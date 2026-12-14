@@ -206,6 +206,183 @@ initialized from a pristine TWS installation stored in the image. The volumes re
   that both API servers can share the pod IP address.
 
 
+## Upgrading TWS / IBC
+
+The image is built on a machine with good bandwidth, exported to one tar file,
+copied to the cluster node and imported straight into its container runtime.
+No registry is involved, so the only thing that crosses a slow link is a
+single resumable file (782 MB for TWS 10.50.1k).
+
+The commands below assume this variable is set in every shell you use:
+
+```
+TAG=tws_10.50.1k_ibc_3.24.2
+```
+
+
+#### 1. Mirror the TWS installer
+
+IBKR only serves the current installer, so each version is kept as a release
+asset of this repository.
+
+1. Download the Linux 64-bit installer from the
+   [TWS offline stable](https://www.interactivebrokers.com/en/trading/tws-offline-stable.php)
+   page.
+2. Create a release tagged `tws-<version>` (for example `tws-10.50.1k`) and
+   upload the file as `tws-stable-standalone-linux-x64.sh`.
+3. Note its checksum: `sha256sum tws-stable-standalone-linux-x64.sh`.
+
+
+#### 2. Update the `Dockerfile`
+
+Work on a branch named after the versions, such as `tws_10.50.1k-ibc_3.24.2`.
+
+| Build argument | Set it to |
+| --- | --- |
+| `TWS_VERSION`, `TWS_SHA256` | The release from step 1 and its checksum |
+| `IBC_VERSION`, `IBC_SHA256` | The latest [IBC release](https://github.com/IbcAlpha/IBC/releases) and the checksum of `IBCLinux-<version>.zip` |
+| `CHROME_VERSION`, `CHROME_SHA256` | Leave alone unless the build can no longer download the pinned version |
+
+Upgrade IBC together with TWS. TWS changes its dialogs between versions, and
+an older IBC stops recognising them; the IBC release notes say which TWS
+versions each release supports.
+
+Every download is checked against its checksum, so a wrong or replaced file
+fails the build instead of ending up in the image.
+
+
+#### 3. Build and test
+
+Build on an x86_64 Linux host. The TWS installer runs during the build, so do
+not build under emulation on an ARM machine.
+
+```
+docker build --provenance=false -t tws:$TAG .
+```
+
+`--provenance=false` leaves the build attestation out, so the exported file
+holds the image and nothing else. Do not pass `--no-cache`: unchanged layers
+are then reused from the previous build.
+
+Check that TWS starts, without any credentials:
+
+```
+docker run -d --name tws-smoke --shm-size=1g -e IBC_TRADING_MODE=paper tws:$TAG
+sleep 60
+docker logs tws-smoke 2>&1 | grep 'IBC:' | tail
+docker rm -f tws-smoke
+```
+
+The log must contain `IBC: detected frame entitled: Login`.
+
+Then log in with the paper account, on a host that can open outbound
+connections to IBKR on TCP ports 4000 and 4001:
+
+```
+docker run -d --name tws-test --shm-size=1g -p 127.0.0.1:5900:5900 \
+    -e IBC_TRADING_MODE=paper -e IBC_USERNAME=... -e IBC_PASSWORD=... \
+    -e VNC_PASSWORD=... tws:$TAG
+docker logs tws-test 2>&1 | grep 'IBC:' | tail -30
+docker rm -f tws-test
+```
+
+Logging in here ends the paper session of the running deployment, so do this
+while the markets are closed. Remove the container afterwards: the credentials
+are stored in its environment.
+
+
+#### 4. Export
+
+```
+docker save tws:$TAG -o $TAG.tar
+sha256sum $TAG.tar
+```
+
+With Docker's containerd image store the layers inside the tar are already
+compressed (782 MB on disk for an image that unpacks to 1.56 GB), so
+compressing the file again is not worth it. With the classic image store the
+tar is uncompressed; pipe it through `zstd -T0 -19` or `xz -T0` instead and
+decompress it on the node before importing.
+
+
+#### 5. Copy to the cluster node
+
+```
+rsync --partial --progress --bwlimit=90K $TAG.tar <node>:<directory>/
+```
+
+`--partial` lets an interrupted transfer continue when the same command is run
+again. The transfer competes with TWS market data for the node's downstream
+bandwidth, so throttle it during market hours or run it while the markets are
+closed. The unit of `--bwlimit` depends on the client: `90K` is 90 KB/s with
+the `openrsync` shipped in macOS, where a bare number means bytes per second,
+while rsync 3.x reads a bare number as KB/s.
+
+On the node, verify the file before importing it:
+
+```
+echo "<checksum from step 4>  $TAG.tar" | sha256sum -c -
+```
+
+
+#### 6. Import
+
+For MicroK8s:
+
+```
+microk8s ctr image import $TAG.tar
+microk8s ctr images ls | grep tws
+```
+
+The image is listed as `docker.io/library/tws:<tag>`. Importing does not touch
+running pods. Repeat it on every node that may run the pod.
+
+
+#### 7. Switch
+
+Do this while the markets are closed.
+
+```
+kubectl -n tws scale deploy/tws --replicas=0
+# set image: docker.io/library/tws:<tag> for both containers in tws-combined.yml
+kubectl apply -f tws-combined.yml
+kubectl -n tws get pod
+kubectl -n tws logs deploy/tws -c live | grep 'IBC:' | tail -30
+```
+
+* Scale to zero first. Otherwise the new pod starts while the old one is still
+  logged in, and the two sessions of the same account end each other.
+* Use the full versioned tag with `imagePullPolicy: IfNotPresent`. An untagged
+  image means `latest`, which Kubernetes tries to pull from a registry on
+  every pod start.
+* Do not use `make k8s-delete` for an upgrade. It also deletes the namespace
+  and the secrets holding the credentials and TWS settings.
+
+If `kubectl` fails with `x509: certificate has expired`, the MicroK8s server
+certificate has run out. It is valid for one year, which is shorter than the
+usual time between upgrades. Renew it on the node and try again:
+
+```
+sudo microk8s refresh-certs --check
+sudo microk8s refresh-certs --cert server.crt
+sudo microk8s refresh-certs --cert front-proxy-client.crt
+```
+
+Each command backs up the current certificates and restarts the MicroK8s
+services; `sudo microk8s refresh-certs --undo` reverts the last one.
+
+
+#### 8. Roll back, clean up
+
+To roll back, set the previous tag in `tws-combined.yml` and repeat step 7;
+the old image is still on the node. Remove it once the new version has run
+without problems for a while:
+
+```
+microk8s ctr images rm docker.io/library/tws:<old tag>
+```
+
+
 ## Environment Variables
 
 See <a href="https://github.com/IbcAlpha/IBC/blob/master/userguide.md#configuring-ibc">the IBC documentation</a> for a description of IBC settings.
